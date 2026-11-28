@@ -1,7 +1,10 @@
 import express from 'express';
 import cors from 'cors';
 import { MongoClient, ObjectId } from 'mongodb';
+import Stripe from 'stripe';
 import 'dotenv/config';
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 const app = express();
 const port = process.env.PORT;
@@ -29,6 +32,7 @@ const database = connectedClient.db("HireLoop");
 const userCollection = database.collection("user");
 const jobsCollection = database.collection("jobs");
 const applicationsCollection = database.collection("applications");
+const paymentsCollection = database.collection("payments");
 
 app.get('/', (req, res) => {
   res.send('Hello World!');
@@ -359,10 +363,77 @@ app.get("/applications/check", async (req, res) => {
   }
 });
 
-// free plan allows up to 3 applications per month
+// Plan limits & helpers (server-side source of truth)
 const FREE_PLAN_MONTHLY_LIMIT = 3;
+const PRO_PLAN_MONTHLY_LIMIT = 30;
 
-// count a seeker's applications this month (free plan limit check)
+const getMonthlyLimitForPlan = (planName, isPremium) => {
+  if (!isPremium) return FREE_PLAN_MONTHLY_LIMIT;
+  const normalized = String(planName || "").toLowerCase();
+  if (normalized === "premium") return null; // unlimited
+  if (normalized === "pro") return PRO_PLAN_MONTHLY_LIMIT;
+  return null;
+};
+
+const findUserByIdentity = async (userId, userEmail) => {
+  const filters = [];
+  if (userId) {
+    if (ObjectId.isValid(String(userId))) {
+      filters.push({ _id: new ObjectId(String(userId)) });
+    }
+    filters.push({ id: String(userId) });
+    filters.push({ _id: String(userId) });
+  }
+  if (userEmail) {
+    filters.push({ email: String(userEmail).trim().toLowerCase() });
+  }
+  if (filters.length === 0) return null;
+  return userCollection.findOne({ $or: filters });
+};
+
+const resolveUserSubscription = async (userId, userEmail) => {
+  const user = await findUserByIdentity(userId, userEmail);
+  if (!user) {
+    return {
+      user: null,
+      isPremium: false,
+      plan: "Free",
+      planExpiresAt: null,
+      monthlyLimit: FREE_PLAN_MONTHLY_LIMIT,
+    };
+  }
+
+  const now = new Date();
+  let isPremium = Boolean(user.premium);
+  let plan = user.plan || (isPremium ? "Pro" : "Free");
+  let planExpiresAt = user.planExpiresAt ? new Date(user.planExpiresAt) : null;
+
+  // Auto-expire subscription in DB once 1-month window has passed
+  if (isPremium && planExpiresAt && planExpiresAt <= now) {
+    isPremium = false;
+    plan = "Free";
+    await userCollection.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          premium: false,
+          plan: "Free",
+          planStatus: "expired",
+        },
+      }
+    );
+  }
+
+  return {
+    user,
+    isPremium,
+    plan,
+    planExpiresAt: planExpiresAt ? planExpiresAt.toISOString() : null,
+    monthlyLimit: getMonthlyLimitForPlan(plan, isPremium),
+  };
+};
+
+// count a seeker's applications this month (plan-aware limit check)
 app.get("/applications/count", async (req, res) => {
   try {
     const { userId, userEmail } = req.query;
@@ -377,6 +448,8 @@ app.get("/applications/count", async (req, res) => {
       identityFilters.push({ userEmail: String(userEmail).trim().toLowerCase() });
     }
 
+    const sub = await resolveUserSubscription(userId, userEmail);
+
     // only applications from the current month count toward the limit
     const now = new Date();
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -386,13 +459,17 @@ app.get("/applications/count", async (req, res) => {
       appliedAt: { $gte: startOfMonth },
     });
 
-    const remaining = Math.max(0, FREE_PLAN_MONTHLY_LIMIT - count);
+    const limit = sub.monthlyLimit;
+    const remaining = limit === null ? null : Math.max(0, limit - count);
+    const limitReached = limit !== null && count >= limit;
 
     res.send({
       count,
-      limit: FREE_PLAN_MONTHLY_LIMIT,
+      limit,
       remaining,
-      limitReached: count >= FREE_PLAN_MONTHLY_LIMIT,
+      limitReached,
+      plan: sub.plan,
+      isPremium: sub.isPremium,
     });
   } catch (err) {
     console.error(err);
@@ -434,6 +511,22 @@ app.post("/applications", async (req, res) => {
       return res.status(409).send({ error: "You have already applied for this job" });
     }
 
+    // Enforce monthly application limit from database plan
+    const sub = await resolveUserSubscription(normalizedUserId, normalizedEmail);
+    if (sub.monthlyLimit !== null) {
+      const now = new Date();
+      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+      const monthlyCount = await applicationsCollection.countDocuments({
+        $or: identityFilters,
+        appliedAt: { $gte: startOfMonth },
+      });
+      if (monthlyCount >= sub.monthlyLimit) {
+        return res.status(403).send({
+          error: `Monthly application limit (${sub.monthlyLimit}) reached for your ${sub.plan} plan. Upgrade to apply to more jobs.`,
+        });
+      }
+    }
+
     const application = {
       jobId: String(jobId),
       userId: normalizedUserId,
@@ -456,6 +549,152 @@ app.post("/applications", async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).send({ error: "Failed to submit application" });
+  }
+});
+
+// get user's current subscription / premium status
+app.get('/payments/status', async (req, res) => {
+  try {
+    const { userId, userEmail } = req.query;
+    if (!userId && !userEmail) {
+      return res.status(400).send({ error: 'userId or userEmail is required' });
+    }
+
+    const sub = await resolveUserSubscription(userId, userEmail);
+    res.send({
+      isPremium: sub.isPremium,
+      plan: sub.plan,
+      planExpiresAt: sub.planExpiresAt,
+      monthlyLimit: sub.monthlyLimit,
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).send({ error: 'Failed to fetch payment status' });
+  }
+});
+
+// payment related api
+app.post('/payments/checkout-verify', async (req, res) => {
+  try {
+    const { sessionId, userId, userEmail } = req.body;
+
+    if (!sessionId) {
+      return res.status(400).send({ success: false, message: 'Session ID is required' });
+    }
+
+    const stripeSession = await stripe.checkout.sessions.retrieve(sessionId, {
+      expand: ['line_items'],
+    });
+
+    const {
+      status,
+      payment_status,
+      customer_email,
+      customer_details,
+      metadata,
+      payment_intent,
+      amount_total,
+    } = stripeSession;
+
+    const sessionEmail = (customer_email || customer_details?.email || '').trim().toLowerCase();
+    const sessionUserId = metadata?.userId || userId || null;
+
+    // 1. Verify the Stripe session belongs to the requesting user
+    if (userId && metadata?.userId && String(metadata.userId) !== String(userId)) {
+      return res.status(403).send({
+        success: false,
+        message: 'Session does not belong to the current user',
+      });
+    }
+    if (userEmail && sessionEmail && sessionEmail !== String(userEmail).trim().toLowerCase()) {
+      return res.status(403).send({
+        success: false,
+        message: 'Session email does not match the current user',
+      });
+    }
+
+    if (status !== 'complete' || payment_status !== 'paid') {
+      return res.status(400).send({ success: false, message: 'Payment verification failed' });
+    }
+
+    // 2. Check if this sessionId was already verified (idempotent)
+    const existingPayment = await paymentsCollection.findOne({ sessionId });
+    if (existingPayment) {
+      return res.send({
+        success: true,
+        alreadyVerified: true,
+        message: 'Payment already verified',
+        plan: existingPayment.planName,
+        expiresAt: existingPayment.expiresAt,
+      });
+    }
+
+    const planName =
+      metadata?.planName ||
+      stripeSession.line_items?.data?.[0]?.description?.replace(/^HireLoop\s+|\s+Plan$/g, '') ||
+      'Pro';
+
+    // 3. Ensure user cannot buy the same active plan before it expires
+    const currentSub = await resolveUserSubscription(sessionUserId, sessionEmail || userEmail);
+    if (
+      currentSub.isPremium &&
+      currentSub.plan.toLowerCase() === String(planName).toLowerCase() &&
+      currentSub.planExpiresAt &&
+      new Date(currentSub.planExpiresAt) > new Date()
+    ) {
+      return res.status(409).send({
+        success: false,
+        message: `You already have an active ${currentSub.plan} plan until ${currentSub.planExpiresAt}`,
+      });
+    }
+
+    const now = new Date();
+    const expiresAt = new Date(now);
+    expiresAt.setMonth(expiresAt.getMonth() + 1);
+
+    // 4. Insert verified payment into payments collection
+    const payment = {
+      sessionId,
+      status,
+      payment_status,
+      customer_email: sessionEmail || userEmail || null,
+      userId: sessionUserId,
+      planName,
+      amountTotal: typeof amount_total === 'number' ? amount_total / 100 : null,
+      payment_date: now,
+      expiresAt,
+      payment_intent: typeof payment_intent === 'string' ? payment_intent : payment_intent?.id ?? null,
+    };
+
+    const result = await paymentsCollection.insertOne(payment);
+
+    // 5. Update user record in MongoDB as premium with 1-month expiration
+    let updateResult = null;
+    if (currentSub.user) {
+      updateResult = await userCollection.updateOne(
+        { _id: currentSub.user._id },
+        {
+          $set: {
+            premium: true,
+            plan: planName,
+            planStatus: 'active',
+            planStartedAt: now,
+            planExpiresAt: expiresAt,
+          },
+        }
+      );
+    }
+
+    return res.send({
+      success: true,
+      plan: planName,
+      expiresAt: expiresAt.toISOString(),
+      result,
+      updateResult,
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).send({ success: false, message: 'Payment verification failed' });
   }
 });
 
