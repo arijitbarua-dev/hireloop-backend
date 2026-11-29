@@ -747,6 +747,18 @@ app.get('/payments/status', async (req, res) => {
   }
 });
 
+// get all payments (admin dashboard)
+app.get('/payments', async (req, res) => {
+  try {
+    const cursor = paymentsCollection.find({}).sort({ payment_date: -1 });
+    const result = await cursor.toArray();
+    res.send(result);
+  } catch (err) {
+    console.error(err);
+    res.status(500).send({ error: 'Failed to fetch payments' });
+  }
+});
+
 // payment related api
 app.post('/payments/checkout-verify', async (req, res) => {
   try {
