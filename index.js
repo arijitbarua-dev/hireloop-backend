@@ -60,6 +60,21 @@ app.get('/jobs', async (req, res) => {
       if (req.query.category){
         query.jobCategory = req.query.category;
       };
+      if (req.query.recruiterId || req.query.recruiterEmail) {
+        const ownerFilters = [
+          // Include legacy jobs created before recruiterId/recruiterEmail tracking
+          { recruiterId: null, recruiterEmail: null },
+        ];
+        if (req.query.recruiterId) {
+          ownerFilters.push({ recruiterId: String(req.query.recruiterId) });
+        }
+        if (req.query.recruiterEmail) {
+          ownerFilters.push({
+            recruiterEmail: String(req.query.recruiterEmail).trim().toLowerCase(),
+          });
+        }
+        query.$and = [...(query.$and || []), { $or: ownerFilters }];
+      }
       if (req.query.search) {
         const search = String(req.query.search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         query.$or = [
@@ -123,6 +138,10 @@ app.post("/jobs", async (req, res) => {
       frequency: body.frequency,
       responsibilities: body.responsibilities,
       qualifications: body.qualifications,
+      recruiterId: body.recruiterId ? String(body.recruiterId) : null,
+      recruiterEmail: body.recruiterEmail
+        ? String(body.recruiterEmail).trim().toLowerCase()
+        : null,
       status: "Active",
       applicants: 0,
       postedAt: new Date(),
@@ -224,6 +243,161 @@ app.put("/jobs/:id", async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).send({ error: "Failed to update job" });
+  }
+});
+
+const ALLOWED_APPLICATION_STATUSES = [
+  "Pending",
+  "Review",
+  "Shortlisted",
+  "Interviewing",
+  "Offered",
+  "Rejected",
+];
+
+// get all applications across a recruiter's jobs
+app.get("/applications/recruiter", async (req, res) => {
+  try {
+    const { recruiterId, recruiterEmail } = req.query;
+
+    const ownerFilters = [{ recruiterId: null, recruiterEmail: null }];
+    if (recruiterId) ownerFilters.push({ recruiterId: String(recruiterId) });
+    if (recruiterEmail) {
+      ownerFilters.push({
+        recruiterEmail: String(recruiterEmail).trim().toLowerCase(),
+      });
+    }
+
+    const recruiterJobs = await jobsCollection
+      .find({ $or: ownerFilters })
+      .toArray();
+
+    const jobIds = recruiterJobs.map((j) => String(j._id));
+    const jobMap = new Map(recruiterJobs.map((j) => [String(j._id), j]));
+
+    const rawApps = jobIds.length
+      ? await applicationsCollection
+          .find({ jobId: { $in: jobIds } })
+          .sort({ appliedAt: -1 })
+          .toArray()
+      : [];
+
+    const applications = rawApps.map((app) => {
+      const job = jobMap.get(String(app.jobId));
+      return {
+        ...app,
+        _id: String(app._id),
+        jobTitle: job?.jobTitle ?? "Unknown Position",
+        companyName: job?.companyName ?? "Unknown Company",
+      };
+    });
+
+    res.send({ applications });
+  } catch (err) {
+    console.error(err);
+    res.status(500).send({ error: "Failed to fetch recruiter applications" });
+  }
+});
+
+// get all applications for a specific job (recruiter view)
+app.get("/jobs/:id/applications", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { recruiterId, recruiterEmail } = req.query;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ error: "Invalid job id" });
+    }
+
+    const job = await jobsCollection.findOne({ _id: new ObjectId(id) });
+    if (!job) {
+      return res.status(404).send({ error: "Job not found" });
+    }
+
+    // Enforce ownership when the job has a recorded creator
+    if (job.recruiterId || job.recruiterEmail) {
+      const normalizedReqEmail = recruiterEmail
+        ? String(recruiterEmail).trim().toLowerCase()
+        : null;
+      const matchesId =
+        recruiterId && job.recruiterId && String(job.recruiterId) === String(recruiterId);
+      const matchesEmail =
+        normalizedReqEmail &&
+        job.recruiterEmail &&
+        String(job.recruiterEmail).toLowerCase() === normalizedReqEmail;
+
+      if (!matchesId && !matchesEmail) {
+        return res.status(403).send({ error: "You do not have access to this job's applications" });
+      }
+    }
+
+    const applications = await applicationsCollection
+      .find({ jobId: String(id) })
+      .sort({ appliedAt: -1 })
+      .toArray();
+
+    res.send({ job, applications });
+  } catch (err) {
+    console.error(err);
+    res.status(500).send({ error: "Failed to fetch job applications" });
+  }
+});
+
+// update an applicant's status (recruiter action)
+app.patch("/applications/:id/status", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status, recruiterId, recruiterEmail } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ error: "Invalid application id" });
+    }
+
+    if (!status || !ALLOWED_APPLICATION_STATUSES.includes(status)) {
+      return res.status(400).send({ error: "Invalid application status" });
+    }
+
+    const application = await applicationsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+    if (!application) {
+      return res.status(404).send({ error: "Application not found" });
+    }
+
+    if (ObjectId.isValid(String(application.jobId))) {
+      const job = await jobsCollection.findOne({
+        _id: new ObjectId(String(application.jobId)),
+      });
+      if (job && (job.recruiterId || job.recruiterEmail)) {
+        const normalizedReqEmail = recruiterEmail
+          ? String(recruiterEmail).trim().toLowerCase()
+          : null;
+        const matchesId =
+          recruiterId && job.recruiterId && String(job.recruiterId) === String(recruiterId);
+        const matchesEmail =
+          normalizedReqEmail &&
+          job.recruiterEmail &&
+          String(job.recruiterEmail).toLowerCase() === normalizedReqEmail;
+
+        if (!matchesId && !matchesEmail) {
+          return res.status(403).send({ error: "Forbidden" });
+        }
+      }
+    }
+
+    await applicationsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { status, updatedAt: new Date() } }
+    );
+
+    res.send({
+      success: true,
+      applicationId: id,
+      status,
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).send({ error: "Failed to update application status" });
   }
 });
 
