@@ -13,6 +13,11 @@ const port = process.env.PORT;
 app.use(express.json());
 app.use(cors());
 
+const myLogger = (req, res, next) => {
+  console.log("Now hitting api", req.url, req.headers)
+  next();
+}
+
 // MongoDB
 const client = new MongoClient(process.env.MONGODB_URL);
 
@@ -30,6 +35,7 @@ export async function connectToMongoDB() {
 const connectedClient = await connectToMongoDB();
 const database = connectedClient.db("HireLoop");
 const userCollection = database.collection("user");
+const sessionCollection = database.collection("session");
 const jobsCollection = database.collection("jobs");
 const applicationsCollection = database.collection("applications");
 const paymentsCollection = database.collection("payments");
@@ -37,6 +43,34 @@ const paymentsCollection = database.collection("payments");
 app.get('/', (req, res) => {
   res.send('Hello World!');
 });
+
+const verifyToken = async (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader){
+    res.send({status: 401, message: "Unauthorized"});
+    return;
+  }
+  const token = authHeader.split(' ')[1];
+  if(!token){
+    res.send({status: 401, message: "Unauthorized"});
+    return;
+  }
+  const query = {token};
+  const session = await sessionCollection.findOne(query);
+  if(!session){
+    res.send({status: 401, message: "Unauthorized"});
+    return;
+  }
+  const userId = session.userId;
+  const user = await useSyncExternalStore.findOne(userQuery);
+  if(!user){
+    res.send({status: 401, message: "Unauthorized"});
+    return;
+  }
+
+  req.user = user;
+  next()
+}
 
 // user api
 app.get('/users', async (req, res) => {
